@@ -1,4 +1,5 @@
-//! Rust kernels for indra_ocr's n-gram language model.
+//! indra_ocr._rs: Indra OCR's Rust kernels.  The n-gram language model here;
+//! reading order, line splitting and the PDF text layer in kernels.rs.
 //!
 //! * `load_tables`: lm.NgramLM's table set-up (read the .npz, merge the
 //!   per-order tables under their length tags, sort, float64 values) done in
@@ -20,6 +21,8 @@ use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
+
+mod kernels;
 
 const TAG_SHIFT: u32 = 61;
 const NEG_INF: f64 = f64::NEG_INFINITY;
@@ -292,7 +295,9 @@ fn load_tables<'py>(
             }
             Ok((t, false))
         })
-        .map_err(PyIOError::new_err)?;
+        .map_err(|e| {
+            if e.contains("do not fit") { PyValueError::new_err(e) } else { PyIOError::new_err(e) }
+        })?;
     let d = PyDict::new(py);
     d.set_item("order", t.order)?;
     d.set_item("bits", t.bits)?;
@@ -330,7 +335,7 @@ fn find(keys: &[u64], vals: &[f64], key: u64) -> Option<f64> {
     (keys[j] == key).then(|| vals[j])
 }
 
-#[pyclass(module = "indra_rs")]
+#[pyclass(module = "indra_ocr._rs")]
 struct NgramLM {
     order: usize,
     #[pyo3(get)]
@@ -489,8 +494,8 @@ impl Beams {
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn beam_search(
-    blank: PyReadonlyArray1<f32>,
-    topv: PyReadonlyArray2<f32>,
+    blank: PyReadonlyArray1<f64>,
+    topv: PyReadonlyArray2<f64>,
     topi: PyReadonlyArray2<i64>,
     mut lm: PyRefMut<'_, NgramLM>,
     alpha: f64,
@@ -531,7 +536,7 @@ fn beam_search(
     let mut ext: Vec<(usize, i64, f64, f64, usize, u64)> = Vec::new();
     let mut order: Vec<(f64, usize)> = Vec::new();
     for t in 0..t_len {
-        let b0 = blank[t] as f64;
+        let b0 = blank[t];
         if b0 > log_skip {
             for e in beams.iter_mut() {
                 e.b = lse(e.b, e.nb) + b0;
@@ -542,7 +547,7 @@ fn beam_search(
         nxt.clear();
         cands.clear();
         for k in 0..k_len {
-            let (c, v) = (ti[[t, k]], tv[[t, k]] as f64);
+            let (c, v) = (ti[[t, k]], tv[[t, k]]);
             if c != 0 && v >= log_floor {
                 cands.push((c, v));
             }
@@ -629,11 +634,17 @@ fn beam_search(
 }
 
 #[pymodule]
-fn indra_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("API", 1)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(load_tables, m)?)?;
     m.add_function(wrap_pyfunction!(beam_search, m)?)?;
     m.add_class::<NgramLM>()?;
+    m.add_function(wrap_pyfunction!(kernels::is_space, m)?)?;
+    m.add_function(wrap_pyfunction!(kernels::cluster, m)?)?;
+    m.add_function(wrap_pyfunction!(kernels::split_points, m)?)?;
+    m.add_function(wrap_pyfunction!(kernels::pdf_char_data, m)?)?;
+    m.add_function(wrap_pyfunction!(kernels::pdf_char_loop, m)?)?;
+    m.add_function(wrap_pyfunction!(kernels::assign_chars, m)?)?;
     Ok(())
 }

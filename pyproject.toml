@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
 
 [project]
 name = "indra-ocr"
@@ -34,5 +34,10 @@ test = ["pytest", "pillow", "pikepdf"]
 indra-ocr = "indra_ocr.cli:main"
 indra-ocr-viewer = "indra_ocr.viewer:main"
 
-[tool.setuptools]
-packages = ["indra_ocr"]
+[tool.maturin]
+# indra_ocr (Python) and its Rust kernels (indra_ocr._rs), one wheel.
+module-name = "indra_ocr._rs"
+manifest-path = "rust/indra_rs/Cargo.toml"
+python-packages = ["indra_ocr"]
+features = ["pyo3/extension-module"]
+include = [{ path = "MODEL_LICENSE", format = "sdist" }, { path = "CHANGELOG.md", format = "sdist" }]

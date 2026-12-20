@@ -8,3 +8,7 @@ uv.lock
 
 # Rust build output
 rust/indra_rs/target/
+
+# the Rust kernels, built in place by an editable install
+indra_ocr/*.so
+indra_ocr/*.pyd

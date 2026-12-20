@@ -9,7 +9,7 @@ import unicodedata
 
 import numpy as np
 
-from . import native
+from . import _rs
 
 N_GEOM = 10
 N_TEXT = 6
@@ -270,55 +270,10 @@ def _cluster(logits: np.ndarray) -> list[list[int]]:
 
     A merge changes only the merged group's row and column of the mean matrix,
     and each row keeps its best partner, so a page of n lines costs about n^2
-    instead of n^3 (an 800-line page: 1.5 s -> tens of ms).  With the native
-    kernels the same steps run in C++ (same groups)."""
-    n = logits.shape[0]
-    if n == 0:
+    instead of n^3.  Runs in Rust (indra_ocr._rs.cluster)."""
+    if logits.shape[0] == 0:
         return []
-    if native.lib is not None:
-        try:
-            return native.lib.cluster(np.ascontiguousarray(logits, np.float64))
-        except Exception as e:  # noqa: BLE001  (the loop below runs instead)
-            native.failed("cluster", e)
-    S = logits.astype(np.float64).copy()
-    np.fill_diagonal(S, 0.0)
-    size = np.ones(n)
-    alive = np.ones(n, bool)
-    members = [[i] for i in range(n)]
-    M = S.copy()  # mean logit between groups; -inf on the diagonal and dead groups
-    np.fill_diagonal(M, -np.inf)
-    best = M.argmax(1)
-    best_v = M[np.arange(n), best]
-    for _ in range(n - 1):
-        a = int(np.argmax(best_v))
-        b = int(best[a])
-        if best_v[a] <= 0:
-            break
-        a, b = min(a, b), max(a, b)
-        S[a] += S[b]
-        S[:, a] += S[:, b]
-        S[a, a] = 0.0
-        size[a] += size[b]
-        alive[b] = False
-        members[a] += members[b]
-        row = S[a] / (size[a] * size)
-        row[~alive] = -np.inf
-        row[a] = -np.inf
-        M[a], M[:, a] = row, row
-        M[b], M[:, b] = -np.inf, -np.inf
-        best_v[b] = -np.inf
-        best[a] = int(row.argmax())
-        best_v[a] = row[best[a]]
-        # other rows: (j, a) changed and (j, b) is gone
-        stale = alive & ((best == a) | (best == b))
-        stale[a] = False
-        for j in np.flatnonzero(stale):
-            best[j] = int(M[j].argmax())
-            best_v[j] = M[j, best[j]]
-        up = alive & (row > best_v)
-        up[a] = False
-        best[up], best_v[up] = a, row[up]
-    return [sorted(members[i]) for i in range(n) if alive[i]]
+    return _rs.cluster(np.ascontiguousarray(logits, np.float64))
 
 
 def decode_blocks_order(

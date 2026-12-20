@@ -12,20 +12,26 @@ sorted keys of the (history, token) pairs the model holds, with their
 log-probabilities, and sorted history keys with their backoff weights.  A key
 packs tokens ``bits`` bits each (0 = line start, t + 1 = token t): 11 unless
 the file says more (a larger vocab), with order x bits at most TAG_SHIFT.
+
+The tables, the lookups and the search run in Rust (indra_ocr._rs).  The
+merged tables are cached on disk next to nothing else (``cache_dir``), so a
+start reads one flat file per model instead of inflating and sorting the
+archive.  tests/_reference.py keeps the former Python code they match.
 """
 
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
 
 import numpy as np
 
-from . import native, rust
+from . import _rs
 
 BITS = 11  # per token, unless lm.npz holds "bits"
 TAG_SHIFT = 61  # the history length goes in the top 3 bits
 BOS = -1
-SCALAR_KEYS = 4  # logp_keys looks up at most this many new keys one at a time
 
 
 def _pack(tokens, bits: int = BITS) -> int:
@@ -35,79 +41,40 @@ def _pack(tokens, bits: int = BITS) -> int:
     return k
 
 
-_RAW = ("k", "v", "hk", "hb")  # the per-length tables, as lm.npz holds them
+def cache_dir() -> Path | None:
+    """Where the merged LM tables are cached: INDRA_OCR_CACHE_DIR ("" or "0"
+    turns the cache off), else $XDG_CACHE_HOME/indra-ocr/lm, else
+    ~/.cache/indra-ocr/lm.  A cache entry is rebuilt when its archive changes."""
+    env = os.environ.get("INDRA_OCR_CACHE_DIR")
+    if env is not None:
+        return None if env.strip() in ("", "0") else Path(env)
+    base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(base) / "indra-ocr" / "lm"
 
 
 class NgramLM:
+    """An lm.npz model: ``p_keys`` / ``p_vals`` (every (history, token) pair,
+    the history length in the top bits) and ``h_keys`` / ``h_vals`` (the
+    histories and their backoff weights), sorted, float64 values."""
+
     def __init__(self, path):
         self._path = path
-        self.cache: dict = {}
-        self.ikcache: dict = {}
-        self._native = None  # the C++ model over the same tables, made on first use
-        self._rust = None  # the Rust model, likewise
-        if rust.lib is not None:
-            try:
-                d = rust.lib.load_tables(str(path), rust.cache_dir())
-            except Exception as e:  # noqa: BLE001  (the numpy set-up below runs instead)
-                rust.failed("load_tables", e)
-            else:
-                self.order, self.bits = int(d["order"]), int(d["bits"])
-                self.vocab_size = int(d["vocab_size"])
-                self.p_keys, self.p_vals = d["p_keys"], d["p_vals"]
-                self.h_keys, self.h_vals = d["h_keys"], d["h_vals"]
-                self._max_logp = float(d["max_logp"])
-                self._set_masks()
-                return  # k, v, hk, hb load from the archive if a caller needs them
-        self._load_raw()
-        if self.order * self.bits > TAG_SHIFT:
-            raise ValueError(f"order {self.order} x {self.bits} bits do not fit a key")
-        # All history lengths in one sorted table, the length in the top bits
-        # (keys use at most order x bits), so a step needs one search per table.
-        tags = [np.uint64(n) << np.uint64(TAG_SHIFT) for n in range(self.order)]
-        for name, keys, vals in (("p", self.k, self.v), ("h", self.hk, self.hb)):
-            allk = np.concatenate([k | t for k, t in zip(keys, tags)])
-            allv = np.concatenate(vals).astype(np.float64)
-            o = np.argsort(allk)
-            setattr(self, f"{name}_keys", allk[o])
-            setattr(self, f"{name}_vals", allv[o])
-        self._set_masks()
-
-    def _set_masks(self):
-        n = np.arange(self.order, dtype=np.uint64)
-        self._tags = (n << np.uint64(TAG_SHIFT))[None, :]
-        self._masks = ((np.uint64(1) << (np.uint64(self.bits) * n)) - np.uint64(1))[
-            None, :
-        ]
-
-    def __getattr__(self, name):
-        # k, v, hk, hb (only logp and max_logp's first computation use them)
-        # are read from the archive on first use when the Rust loader made the
-        # merged tables.
-        if name in _RAW and "_path" in self.__dict__:
-            self._load_raw()
-            return self.__dict__[name]
-        raise AttributeError(name)
-
-    def _load_raw(self):
-        z = np.load(self._path)
-        self.order = int(z["order"])
-        self.vocab_size = int(z["vocab_size"])
-        self.bits = int(z["bits"]) if "bits" in z else BITS
-        if self.order * self.bits > TAG_SHIFT:
-            raise ValueError(f"order {self.order} x {self.bits} bits do not fit a key")
-        self.k = [z[f"k{n}"] for n in range(self.order)]
-        self.v = [z[f"v{n}"] for n in range(self.order)]
-        self.hk = [z[f"hk{n}"] for n in range(self.order)]
-        self.hb = [z[f"hb{n}"] for n in range(self.order)]
+        d = _rs.load_tables(str(path), cache_dir())
+        self.order, self.bits = int(d["order"]), int(d["bits"])
+        self.vocab_size = int(d["vocab_size"])
+        self.max_logp = float(d["max_logp"])  # bounds every logp: the search's pruning uses it
+        self.p_keys, self.p_vals = d["p_keys"], d["p_vals"]
+        self.h_keys, self.h_vals = d["h_keys"], d["h_vals"]
+        self._rust = None
 
     def __getstate__(self) -> dict:
-        # the native and Rust models live in this process: rebuilt on demand
-        return {**self.__dict__, "_native": None, "_rust": None}
+        # the Rust model lives in this process: rebuilt on demand
+        return {**self.__dict__, "_rust": None}
 
     def rust_lm(self):
-        """The Rust kernels' NgramLM over these tables (same values as logp_keys)."""
+        """The Rust model over these tables (it keeps its own lookup cache)."""
         if self._rust is None:
-            self._rust = rust.lib.NgramLM(
+            self._rust = _rs.NgramLM(
                 self.order,
                 self.bits,
                 self.vocab_size,
@@ -119,164 +86,37 @@ class NgramLM:
             )
         return self._rust
 
-    def native_lm(self):
-        """The native kernels' NgramLM over these tables (same values as logp_keys)."""
-        if self._native is None:
-            self._native = native.lib.NgramLM(
-                self.order,
-                self.bits,
-                self.vocab_size,
-                self.p_keys,
-                self.p_vals,
-                self.h_keys,
-                self.h_vals,
-                self.max_logp,
-            )
-        return self._native
-
-    @property
-    def max_logp(self) -> float:
-        """An upper bound of every value logp and logp_keys return: the largest
-        log-probability plus every positive backoff weight a back-off can add."""
-        if not hasattr(self, "_max_logp"):
-            top = max(float(self.p_vals.max()), -math.log(self.vocab_size))
-            bo = sum(max(0.0, float(h.max())) for h in self.hb if len(h))
-            self._max_logp = top + bo
-        return self._max_logp
-
-    @staticmethod
-    def _find(keys: np.ndarray, key: int) -> int:
-        i = int(np.searchsorted(keys, np.uint64(key)))
-        return i if i < len(keys) and int(keys[i]) == key else -1
-
-    def logp(self, hist: tuple, t: int) -> float:
-        ck = (hist, t)
-        v = self.cache.get(ck)
-        if v is not None:
-            return v
-        top = min(len(hist), self.order - 1)
-        hs = [tuple(hist[len(hist) - n :]) if n else () for n in range(top + 1)]
-        m = 0  # the longest history the model has seen
-        for n in range(1, top + 1):
-            if self._find(self.hk[n], _pack(hs[n], self.bits)) < 0:
-                break
-            m = n
-        acc, v = 0.0, None
-        for n in range(m, -1, -1):
-            i = self._find(self.k[n], _pack(hs[n] + (t,), self.bits))
-            if i >= 0:
-                v = acc + float(self.v[n][i])
-                break
-            acc += float(self.hb[n][self._find(self.hk[n], _pack(hs[n], self.bits))])
-        if v is None:
-            v = acc - math.log(self.vocab_size)
-        if len(self.cache) < 1_000_000:
-            self.cache[ck] = v
-        return v
-
-    def _logp_key(self, key: int) -> float:
-        """logp_keys for one key, without the array set-up (the same table
-        searches, and the same float additions in the same order)."""
-        if not hasattr(self, "_hb0"):
-            i = self._find(self.h_keys, 0)  # the empty history
-            self._hb0 = float(self.h_vals[i]) if i >= 0 else 0.0
-            self._logv = math.log(self.vocab_size)
-        v = self.ikcache.get(key)
-        if v is not None:
-            return v
-        b, N = self.bits, self.order
-        ct = key & ((1 << b) - 1)
-        hist = key >> b
-        hkeys, pkeys = self.h_keys, self.p_keys
-        # x[n]: the backoff weight of the length-n history, for n <= m (the
-        # longest history the model has seen); m counts the seen lengths from 1.
-        x = [self._hb0]
-        hs = [0]
-        for n in range(1, N):
-            h = hist & ((1 << (b * n)) - 1)
-            q = np.uint64(h | (n << TAG_SHIFT))
-            j = int(hkeys.searchsorted(q))
-            if j >= len(hkeys) or hkeys[j] != q:
-                break
-            x.append(float(self.h_vals[j]))
-            hs.append(h)
-        m = len(x) - 1
-        acc = 0.0
-        for n in range(m, -1, -1):
-            q = np.uint64((hs[n] << b) | ct | (n << TAG_SHIFT))
-            j = int(pkeys.searchsorted(q))
-            if j < len(pkeys) and pkeys[j] == q:
-                v = acc + float(self.p_vals[j])
-                break
-            acc += x[n]
-        else:
-            v = acc - self._logv
-        if len(self.ikcache) < 1_000_000:
-            self.ikcache[key] = v
-        return v
-
     def logp_keys(self, keys: list[int]) -> list[float]:
         """logp for many (history, token) pairs, each given as one key: the
-        last order - 1 history tokens and then the token, packed (``_pack``).
-        Shorter histories are the key's low bits, so every history length
-        is one vectorized search over all the pairs."""
-        get = self.ikcache.get
-        out = [get(k) for k in keys]
-        miss = [i for i, v in enumerate(out) if v is None]
-        if not miss:
-            return out
-        if len(miss) <= SCALAR_KEYS:
-            for i in miss:
-                out[i] = self._logp_key(keys[i])
-            return out
-        N, P = self.order, len(miss)
-        full = np.array([keys[i] for i in miss], np.uint64)[:, None]
-        b = np.uint64(self.bits)
-        ct = full & np.uint64((1 << self.bits) - 1)
-        hq = (full >> b) & self._masks
-        pq = (hq << b) | ct | self._tags
-        hq = hq | self._tags
-        found = []
-        for table, vals, q in (
-            (self.h_keys, self.h_vals, hq),
-            (self.p_keys, self.p_vals, pq),
-        ):
-            j = np.minimum(np.searchsorted(table, q), len(table) - 1)
-            hit = table[j] == q
-            found.append((hit, np.where(hit, vals[j], 0.0)))
-        (h_ok, hb), (p_ok, pv) = found
-        h_ok[:, 0] = True
-        # m: the longest history length the model has seen, per pair.  The
-        # value comes from the longest seen history n <= m that saw the token,
-        # plus the backoff weights of the longer seen histories (n, m]; with
-        # no such n, all backoffs and a uniform floor.
-        m = np.cumprod(h_ok[:, 1:], axis=1).sum(1) if N > 1 else np.zeros(P, int)
-        valid = np.arange(N)[None, :] <= m[:, None]
-        hitm = valid & p_ok
-        has = hitm.any(1)
-        chosen = N - 1 - np.argmax(hitm[:, ::-1], axis=1)
-        suffix = np.zeros((P, N + 1))
-        suffix[:, :N] = np.cumsum((hb * valid)[:, ::-1], axis=1)[:, ::-1]
-        rows = np.arange(P)
-        res = np.where(
-            has,
-            suffix[rows, chosen + 1] + pv[rows, chosen],
-            suffix[:, 0] - math.log(self.vocab_size),
-        )
-        for r, i in enumerate(miss):
-            out[i] = float(res[r])
-            if len(self.ikcache) < 1_000_000:
-                self.ikcache[keys[i]] = out[i]
-        return out
+        last order - 1 history tokens and then the token, packed (``_pack``)."""
+        return self.rust_lm().logp_keys([int(k) for k in keys])
 
+    def logp(self, hist: tuple, t: int) -> float:
+        """log P(t | hist) for a history of any length: the longest suffix of
+        ``hist`` (at most order - 1 tokens) the model has seen, backing off
+        from there.  (logp_keys packs the history into the key instead, so a
+        short history there reads as one that starts the line.)"""
+        hist = tuple(hist)
+        top = min(len(hist), self.order - 1)
+        hs = [hist[len(hist) - n :] if n else () for n in range(top + 1)]
 
-def _lse(a: float, b: float) -> float:
-    if a == -math.inf:
-        return b
-    if b == -math.inf:
-        return a
-    m = max(a, b)
-    return m + math.log(math.exp(a - m) + math.exp(b - m))
+        def find(keys, vals, n, toks):
+            q = np.uint64(_pack(toks, self.bits) | (n << TAG_SHIFT))
+            i = int(np.searchsorted(keys, q))
+            return float(vals[i]) if i < len(keys) and keys[i] == q else None
+
+        m = 0  # the longest history the model has seen
+        for n in range(1, top + 1):
+            if find(self.h_keys, self.h_vals, n, hs[n]) is None:
+                break
+            m = n
+        acc = 0.0
+        for n in range(m, -1, -1):
+            v = find(self.p_keys, self.p_vals, n, hs[n] + (t,))
+            if v is not None:
+                return acc + v
+            acc += find(self.h_keys, self.h_vals, n, hs[n])
+        return acc - math.log(self.vocab_size)
 
 
 def beam_search(
@@ -294,153 +134,21 @@ def beam_search(
     log-probabilities; topv / topi: [T, k] the k best classes per step (blank
     included) and their log-probabilities; a class under ``cand_floor``
     probability at a step is not tried there.  Returns (token ids, the step
-    where each token was first emitted).  With the native kernels the same
-    search runs in C++ (same result: the same float64 steps and tie order),
-    and with indra-rs in Rust (a port of the C++, the same result again)."""
-    if rust.lib is not None and isinstance(lm, NgramLM):
-        try:
-            return rust.lib.beam_search(
-                np.ascontiguousarray(blank, np.float32),
-                np.ascontiguousarray(topv, np.float32),
-                np.ascontiguousarray(topi, np.int64),
-                lm.rust_lm(),
-                alpha,
-                beta,
-                beam,
-                blank_skip,
-                cand_floor,
-            )
-        except Exception as e:  # noqa: BLE001  (C++ or the search below runs instead)
-            rust.failed("beam_search", e)
-    if native.lib is not None and isinstance(lm, NgramLM):
-        try:
-            return native.lib.beam_search(
-                np.ascontiguousarray(blank, np.float32),
-                np.ascontiguousarray(topv, np.float32),
-                np.ascontiguousarray(topi, np.int64),
-                lm.native_lm(),
-                alpha,
-                beta,
-                beam,
-                blank_skip,
-                cand_floor,
-            )
-        except Exception as e:  # noqa: BLE001  (the search below runs instead)
-            native.failed("beam_search", e)
-    inf = math.inf
-    exp, log = math.exp, math.log
-    bits = lm.bits
-    hmask = (1 << (bits * (lm.order - 1))) - 1
-    # A prefix is a node of a token trie: node 0 is the empty prefix, node k
-    # extends node parent[k] by token[k]; trie maps (parent, token) -> node.
-    # (A tuple of tokens costs its length to hash and to extend.)
-    trie: dict = {}
-    parent, token = [-1], [-1]
-    # Beams in score order: (node, log p ending in blank, log p ending in
-    # non-blank, lm score, steps (linked: (step, earlier steps)), the prefix's
-    # last order - 1 tokens packed, log p of the prefix).  The log-sums are
-    # _lse, inlined.
-    beams = [(0, 0.0, -inf, 0.0, None, 0, 0.0)]
-    log_skip = log(blank_skip)
-    log_floor = log(cand_floor)
-    reach = beta + alpha * lm.max_logp
-    blank, topv, topi = blank.tolist(), topv.tolist(), topi.tolist()
-    for t, b0 in enumerate(blank):
-        if b0 > log_skip:
-            beams = [
-                (p, tot + b0, -inf, s, st, hk, tot + b0)
-                for p, b, nb, s, st, hk, tot in beams
-            ]
-            continue
-        cands = [(c, v) for c, v in zip(topi[t], topv[t]) if c != 0 and v >= log_floor]
-        # node -> [log p ending in blank, in non-blank, lm score, steps, history]
-        nxt: dict = {}
-        # Every beam's own entries first (the blank, and a repeat that collapses):
-        # their scores only grow below, so with a full beam the lowest of them is
-        # a floor; a new prefix that cannot reach it never enters the beam, and
-        # its LM score is not looked up (the result is the same).
-        for p, b, nb, s, st, hk, tot in beams:
-            last = token[p]
-            rep = -inf
-            for c, lp in cands:
-                if c == last:
-                    rep = nb + lp
-            nxt[p] = [tot + b0, rep, s, st, hk]
-        floor = -inf
-        if len(beams) >= beam:
-            for e in nxt.values():
-                x, y = e[0], e[1]
-                if y == -inf:
-                    v = x + e[2]
-                elif x == -inf:
-                    v = y + e[2]
-                else:
-                    m = x if x > y else y
-                    v = m + log(exp(x - m) + exp(y - m)) + e[2]
-                if v < floor or floor == -inf:
-                    floor = v
-        floor -= 1e-9  # float slack
-        ext = []  # (parent node, class, log p of the new token, lm score, steps, history)
-        for p, b, nb, s, st, hk, tot in beams:
-            last = token[p]
-            for c, lp in cands:
-                # after a blank, the same class is a new token
-                new_from = b + lp if c == last else tot + lp
-                if new_from == -inf:
-                    continue
-                q = trie.get((p, c))
-                old = nxt.get(q) if q is not None else None
-                if old is not None:  # an existing beam: merges, its LM score stays
-                    y = old[1]
-                    if y == -inf:
-                        old[1] = new_from
-                    else:
-                        m = y if y > new_from else new_from
-                        old[1] = m + log(exp(y - m) + exp(new_from - m))
-                elif new_from + s + reach >= floor:
-                    ext.append((p, c, new_from, s, st, hk))
-        if ext:
-            lps = lm.logp_keys([(e[5] << bits) | (e[1] + 1) for e in ext])
-            for (p, c, new_from, s, st, hk), lmp in zip(ext, lps):
-                q = trie.get((p, c))
-                if q is None:
-                    q = trie[(p, c)] = len(parent)
-                    parent.append(p)
-                    token.append(c)
-                nxt[q] = [
-                    -inf,
-                    new_from,
-                    s + alpha * lmp + beta,
-                    (t, st),
-                    ((hk << bits) | (c + 1)) & hmask,
-                ]
-        scored = []
-        for q, (x, y, s, st, hk) in nxt.items():
-            if y == -inf:
-                tot = x
-            elif x == -inf:
-                tot = y
-            else:
-                m = x if x > y else y
-                tot = m + log(exp(x - m) + exp(y - m))
-            scored.append((-(tot + s), (q, x, y, s, st, hk, tot)))
-        scored.sort(key=_first)
-        beams = [e for _, e in scored[:beam]]
-    best = max(beams, key=_score)
-    ids, steps = [], []
-    q, st = best[0], best[4]
-    while q > 0:
-        ids.append(token[q])
-        q = parent[q]
-    while st is not None:
-        steps.append(st[0])
-        st = st[1]
-    return ids[::-1], steps[::-1]
-
-
-def _first(kv):
-    return kv[0]
-
-
-def _score(e):
-    return e[6] + e[3]
+    where each token was first emitted)."""
+    blank = np.ascontiguousarray(blank, np.float64).reshape(-1)
+    topv = np.ascontiguousarray(topv, np.float64)
+    topi = np.ascontiguousarray(topi, np.int64)
+    if topv.ndim != 2:  # an empty line, or one step given flat
+        topv, topi = topv.reshape(len(blank), -1), topi.reshape(len(blank), -1)
+    ids, steps = _rs.beam_search(
+        blank,
+        topv,
+        topi,
+        lm.rust_lm(),
+        alpha,
+        beta,
+        beam,
+        blank_skip,
+        cand_floor,
+    )
+    return list(ids), list(steps)

@@ -24,7 +24,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import native
+from . import _rs
 from .ctc import lm_inputs, peak_prob
 from .det_post import OUT_STRIDE, decode, page_to_input
 from .layout_post import TABLE, page_blocks, page_markdown, split_blocks
@@ -414,9 +414,7 @@ class OrtOCR:
 
             self.pool = ThreadPoolExecutor(threads)
         so = ort.SessionOptions()
-        so.intra_op_num_threads = threads
-        so.inter_op_num_threads = 1
-        self.thread_mode = configure_threads(so, threads)
+        configure_threads(so, threads)  # idle threads sleep: see ort_session
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         # No CPU memory arena: with line batches of changing shape it kept growing
         # (onnxruntime 1.31: rec.onnx +1.4 GB over 10 identical runs; a 40-page
@@ -1231,38 +1229,18 @@ class OrtOCR:
         self, box, toks: list, gap: float, at: list | None = None
     ) -> list[tuple[list, str, list]]:
         """Cut a line where two neighbouring characters are more than ``gap``
-        line heights apart (the detector merged two cells or columns).
-        Returns [(box, text, tokens)]; one item when nothing is cut."""
+        line heights apart (the detector merged two cells or columns), or at a
+        position in ``at`` between them.  Returns [(box, text, tokens)]; one item
+        when nothing is cut.  The cut points come from Rust (_rs.split_points)."""
         h = max(1.0, float(box[3] - box[1]))
-        segs: list[list] = [[]]
-        prev = None
-        at = sorted(at or [])
-        cuts = None
-        if native.lib is not None and isinstance(toks, list):
-            # the same cuts, found in C++: the tokens that start a new segment
-            try:
-                space = self.vocab.index.get(" ")
-                cuts = native.lib.split_points(toks, gap * h, at, space)
-            except Exception as e:  # noqa: BLE001  (the loop below finds them)
-                native.failed("split_points", e)
-        if cuts is not None:
-            bounds = [0, *cuts, len(toks)]
-            segs = [toks[a:b] for a, b in zip(bounds, bounds[1:])]
-        else:
-            for tk in toks:
-                x = tk[1]
-                if not self._is_space(tk[0]):
-                    cut = prev is not None and (
-                        x - prev > gap * h or any(prev < c < x for c in at)
-                    )
-                    if cut:
-                        segs.append([])
-                    prev = x
-                segs[-1].append(tk)
-        if len(segs) == 1:
+        toks = list(toks)
+        cuts = _rs.split_points(toks, gap * h, sorted(at or []), self.vocab.index.get(" "))
+        if not cuts:
             return [(list(box[:4]), self._decode(toks), toks)]
+        bounds = [0, *cuts, len(toks)]
         out = []
-        for sg in segs:
+        for a, b in zip(bounds, bounds[1:]):
+            sg = toks[a:b]
             text = self._decode(sg).strip()
             xs = [tk[1] for tk in sg if not self._is_space(tk[0])]
             if text and xs:

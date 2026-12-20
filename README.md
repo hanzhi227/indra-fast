@@ -19,6 +19,14 @@
 
 <hr/>
 
+> **Unofficial fork: Indra OCR with Rust kernels.** Not affiliated with or endorsed by Datalab;
+> the upstream project is [datalab-to/indra](https://github.com/datalab-to/indra). This fork
+> stops ONNX Runtime's idle threads from spinning and moves the remaining Python hot loops to
+> Rust (`indra_ocr._rs`), with byte-identical output. On a 4-core Intel N150 a receipt photo goes from
+> 17.5 s load + 4.8 s per page to **0.8 s load + 0.32 s per page**. Results and method:
+> [docs/fast-fork.md](docs/fast-fork.md). Install from a clone with a Rust toolchain:
+> `pip install .` (the build compiles the kernels with maturin).
+
 # Indra OCR
 
 Indra OCR is a compact OCR pipeline that runs on CPU. It turns PDFs and images into markdown, text, or JSON with boxes, and it reads handwriting, 80+ languages, and pages at any angle.

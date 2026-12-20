@@ -1,7 +1,7 @@
 """Warm page time and output for one configuration: threads, provider."""
-import sys, time, statistics, indra_ocr
+import os, sys, tempfile, time, statistics, indra_ocr
 img, threads, prov, out = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
-providers = {"cpu": None, "ov-cpu": [("OpenVINOExecutionProvider", {"device_type": "CPU", "cache_dir": "/tmp/claude-1000/s/257299969319/scratchpad/ovcpu"}), "CPUExecutionProvider"]}[prov]
+providers = {"cpu": None, "ov-cpu": [("OpenVINOExecutionProvider", {"device_type": "CPU", "cache_dir": os.path.join(tempfile.gettempdir(), "indra-ov-cpu")}), "CPUExecutionProvider"]}[prov]
 t = time.time(); conv = indra_ocr.load(threads=threads, mode="ocr", providers=providers); load = time.time() - t
 first = "\n".join(str(getattr(p, "markdown", p)) for _, p in conv.convert(img)); open(out, "w").write(first)
 w = []

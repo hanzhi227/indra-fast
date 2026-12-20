@@ -28,7 +28,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import native
+from . import _rs
 from .agree import snippet
 from .pipeline import InputError, OrtOCR, Page, is_pdf, quarter_turns, read_images
 from .textlayer import BROKEN_FONT_MAP, page_turn, read_text_layer, vertical_layout
@@ -206,38 +206,6 @@ def _render(page, scale: float) -> np.ndarray:
     return np.ascontiguousarray(arr[..., 0] if arr.ndim == 3 else arr)
 
 
-def _smallest_box(
-    ink: list, boxes: np.ndarray, area: np.ndarray, k: float
-) -> np.ndarray:
-    """Per character box in ``ink`` (points; l, b, r, t as the text layer gives
-    them), the index of the smallest detected box (pixels, ``k`` per point)
-    that holds the character's center, the first one on a tie; -1 for none.
-    Same result as testing one character at a time against ``boxes``."""
-    out = np.full(len(ink), -1, np.int64)
-    if not len(ink) or not len(boxes):
-        return out
-    # One character's center is a scalar of the box values' type; numpy
-    # compares it with ``boxes`` in the dtype its promotion rules give.
-    cmp = np.result_type(boxes.dtype, type(ink[0][0])(1.0))
-    chars = np.asarray(ink, float).reshape(-1, 4)
-    cx = (chars[:, 0] + chars[:, 2]) / 2 * k
-    cy = (chars[:, 1] + chars[:, 3]) / 2 * k
-    step = max(1, 4_000_000 // len(boxes))  # bounds the [chars, boxes] masks
-    for s in range(0, len(chars), step):
-        x = cx[s : s + step, None].astype(cmp)
-        y = cy[s : s + step, None].astype(cmp)
-        inside = (
-            (boxes[None, :, 0] <= x)
-            & (x <= boxes[None, :, 2])
-            & (boxes[None, :, 1] <= y)
-            & (y <= boxes[None, :, 3])
-        )
-        a = np.where(inside, area[None, :], np.inf)
-        j = a.argmin(1)
-        out[s : s + step] = np.where(inside[np.arange(len(j)), j], j, -1)
-    return out
-
-
 def _line_chars(toks: list, by: dict, k: float, index: dict | None = None) -> list | None:
     """(char, x0, y0, x1, y1) in pixels for the non-space text-layer tokens of one
     line, in token order: each token's box is the box of the character of its run
@@ -287,43 +255,29 @@ def assign_runs(runs: list, boxes: np.ndarray, k: float) -> tuple[list[list], in
     table cells splits between them.  Inside a detected line, each run's part
     keeps the PDF character order, and the parts are ordered by x.  ``boxes``
     are pixels, ``k`` pixels per point.  Returns (tokens per detected line,
-    characters outside every box)."""
-    parts: list[dict] = [{} for _ in range(len(boxes))]  # line -> run idx -> tokens
-    lost = 0
+    characters outside every box).  Each character's line comes from Rust
+    (_rs.assign_chars)."""
     if not len(boxes):
         return [], sum(not c.isspace() for r in runs for c, _ in r.chars)
-    if native.lib is not None:
-        try:
-            n_lost = _assign_native(runs, boxes, k, parts)
-        except Exception as e:  # noqa: BLE001  (the loop below assigns them)
-            native.failed("assign_chars", e)
-            n_lost = None
-            for p in parts:  # start over from empty lines
-                p.clear()
-        if n_lost is not None:
-            lost, runs = n_lost, []  # assigned
-    area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-    # Every character's box at once: its center, and the smallest detected box
-    # holding it (the first such box on a tie), or -1.
-    ink = [b for run in runs for c, b in run.chars if not c.isspace()]
-    home = _smallest_box(ink, boxes, area, k)
-    n = 0
-    for pos, run in enumerate(runs):
-        idx = run.seq if run.seq is not None else pos
-        j = None
-        for c, b in run.chars:
-            if not c.isspace():
-                j = int(home[n])
-                cx = (b[0] + b[2]) / 2 * k
-                n += 1
-                if j < 0:
-                    lost += 1
-                    j = None
-                    continue
-                parts[j].setdefault(idx, []).append((c, cx, idx))
-            elif j is not None:
-                prev = parts[j][idx][-1]
-                parts[j][idx].append((c, prev[1], idx))
+    parts: list[dict] = [{} for _ in range(len(boxes))]  # line -> run idx -> tokens
+    chars = [c for r in runs for c, _ in r.chars]
+    lost = 0
+    if chars:
+        codes = np.frombuffer("".join(chars).encode("utf-32-le"), "<u4")
+        if len(codes) != len(chars):
+            raise ValueError("assign_runs: every token must be one character")
+        start = np.cumsum([0] + [len(r.chars) for r in runs], dtype=np.int64)
+        cboxes = np.array([b for r in runs for _, b in r.chars], np.float64).reshape(-1, 4)
+        line_of, x_of, lost = _rs.assign_chars(
+            codes, cboxes, start, np.ascontiguousarray(boxes[:, :4], np.float32), float(k)
+        )
+        line_of, xs = line_of.tolist(), list(x_of)  # float64 scalars, as the centres were
+        for pos, run in enumerate(runs):
+            idx = run.seq if run.seq is not None else pos
+            for i in range(start[pos], start[pos + 1]):
+                j = line_of[i]
+                if j >= 0:
+                    parts[j].setdefault(idx, []).append((chars[i], xs[i], idx))
     toks: list[list] = []
     for line in parts:
         tk: list = []
@@ -339,39 +293,6 @@ def assign_runs(runs: list, boxes: np.ndarray, k: float) -> tuple[list[list], in
             tk += line[idx]
         toks.append(tk)
     return toks, lost
-
-
-def _assign_native(runs: list, boxes: np.ndarray, k: float, parts: list) -> int | None:
-    """The loop of assign_runs with the native kernels: each character's line
-    and x come from C++ (the same tests in float64, the same smallest box), and
-    the tokens go into ``parts`` as the loop puts them.  Returns the lost count,
-    or None (``parts`` untouched) for runs the kernel does not take: runs
-    without their boxes array, or tokens that are not one character."""
-    if any(r.boxes is None or len(r.boxes) != len(r.chars) for r in runs):
-        return None
-    chars = [c for r in runs for c, _ in r.chars]
-    if not chars:
-        return 0
-    codes = np.frombuffer("".join(chars).encode("utf-32-le"), "<u4")
-    if len(codes) != len(chars):
-        return None
-    start = np.cumsum([0] + [len(r.chars) for r in runs], dtype=np.int64)
-    line_of, x_of, lost = native.lib.assign_chars(
-        codes,
-        np.ascontiguousarray(np.concatenate([r.boxes for r in runs]), np.float64),
-        start,
-        np.ascontiguousarray(boxes[:, :4], np.float32),
-        float(k),
-    )
-    line_of = line_of.tolist()
-    xs = list(x_of)  # float64 scalars, as the loop's centres are
-    for pos, run in enumerate(runs):
-        idx = run.seq if run.seq is not None else pos
-        for i in range(start[pos], start[pos + 1]):
-            j = line_of[i]
-            if j >= 0:
-                parts[j].setdefault(idx, []).append((chars[i], xs[i], idx))
-    return lost
 
 
 class Converter:

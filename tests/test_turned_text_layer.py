@@ -80,7 +80,7 @@ def test_a_sideways_label_on_an_upright_page_is_its_own_run(tmp_path):
 
 
 def test_surrogate_pairs_join_into_one_character():
-    from indra_ocr.textlayer import code_point
+    from _reference import code_point  # the spec of _rs.pdf_char_loop (test_rust)
 
     assert code_point(0xD835, 0xDC64) == (
         "\U0001d464",

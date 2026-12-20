@@ -1,6 +1,6 @@
 import numpy as np
 
-from indra_ocr.document import _smallest_box
+from _reference import _smallest_box  # the oracle the Rust assign_chars is tested against
 
 
 def _one_at_a_time(ink, boxes, area, k):

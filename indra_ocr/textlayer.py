@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import native
+from . import _rs
 
 MAX_INVISIBLE_FRAC = 0.05
 MAX_BAD_CHAR_FRAC = 0.005
@@ -59,7 +59,7 @@ class TextLine:
     chars: list = field(default_factory=list)  # (char, bbox) in PDF order
     quarter: int = 0  # quarter turns from upright in the (turned) frame
     seq: int | None = None  # position in the page's content order (all runs)
-    boxes: np.ndarray | None = None  # the chars' boxes [n, 4] (for the native kernels)
+    boxes: np.ndarray | None = None  # the chars' boxes [n, 4]
 
 
 @dataclass
@@ -131,17 +131,6 @@ def page_turn(stats: dict) -> int:
     return k if q[k] > 0.5 * max(stats.get("chars", 0), 1) else 0
 
 
-def code_point(u: int, u2: int = 0) -> tuple[str, bool]:
-    """The character of pdfium's UTF-16 code unit ``u`` (``u2``: the next unit),
-    and whether it used ``u2``.  A character above U+FFFF (math italic letters,
-    emoji, rare CJK) comes as two surrogates; a lone surrogate becomes U+FFFD."""
-    if 0xD800 <= u <= 0xDBFF and 0xDC00 <= u2 <= 0xDFFF:
-        return chr(0x10000 + ((u - 0xD800) << 10) + (u2 - 0xDC00)), True
-    if 0xD800 <= u <= 0xDFFF:
-        return "\ufffd", False
-    return chr(u), False
-
-
 def extract_runs(
     page, turn: int = 0, frame: int | None = None
 ) -> tuple[list[TextLine], dict]:
@@ -150,11 +139,6 @@ def extract_runs(
     order; boxes are in the frame turned by ``frame`` (default ``turn``): a
     vertical page has upright characters (turn 0) read in a turned frame (3)."""
     frame = turn if frame is None else frame
-    import ctypes
-
-    import pypdfium2
-    import pypdfium2.raw as R
-
     tp = page.get_textpage()
     try:
         n = tp.count_chars()
@@ -167,68 +151,9 @@ def extract_runs(
         # (/Rotate 90, 270), where L alone turns the page 180 degrees the wrong way.
         F = np.diag([1.0, -1.0])
         L = F @ _device_affine(page)[:, :2] @ F
-        # The loop below runs once per character: raw pdfium calls with reused
-        # buffers, and the upright and font-map tests cached per angle and per
-        # character (a page has few distinct ones).
-        get_unicode, get_angle = R.FPDFText_GetUnicode, R.FPDFText_GetCharAngle
-        get_box, raw_tp = R.FPDFText_GetCharBox, tp.raw
-        fast = None
-        if native.lib is not None:
-            try:
-                fast = _native_chars(tp, n, L, turn)
-            except Exception as e:  # noqa: BLE001  (the loop below runs instead)
-                native.failed("pdf_chars", e)
-        if fast is not None:
-            chars, raw, breaks, qs, n_chars, n_rot, n_bad, quarters = fast
-            n = 0  # the loop below has nothing left to do
-        else:
-            chars, raw, breaks = [], [], []  # breaks: run ends after these positions
-            qs: list = []  # each character's quarter turn relative to ``turn``
-            n_chars = n_rot = n_bad = 0
-            quarters = [0, 0, 0, 0]
-        bl, br, bb, bt = (ctypes.c_double() for _ in range(4))
-        pl, pr, pb, pt = (ctypes.byref(v) for v in (bl, br, bb, bt))
-        upright: dict = {}
-        bad: dict = {}
-        cur_q = 0
-        low = False  # this index is the second half of a surrogate pair
-        for i in range(n):
-            if low:
-                low = False
-                continue
-            u = get_unicode(raw_tp, i)
-            u2 = (
-                get_unicode(raw_tp, i + 1) if 0xD800 <= u <= 0xDBFF and i + 1 < n else 0
-            )
-            c, low = code_point(u, u2)
-            if c in "\r\n":
-                breaks.append(len(chars))
-                continue
-            if c == "\x02":  # pdfium's mark for a hyphen at a line break
-                c = "-"
-            if not c.isspace():
-                n_chars += 1
-                k = bad.get(c)
-                if k is None:
-                    k = bad[c] = bad_char_count(c)
-                n_bad += k
-                a = get_angle(raw_tp, i)
-                q = upright.get(a, -1)
-                if q == -1:
-                    q = upright[a] = _quarter(L @ np.array([math.cos(a), math.sin(a)]))
-                if q is not None:
-                    quarters[q] += 1
-                if q != turn:
-                    n_rot += 1  # not upright on the rendered page
-                if q is None:  # not a quarter turn: not read
-                    breaks.append(len(chars))
-                    continue
-                cur_q = (q - turn) % 4
-            chars.append(c)
-            qs.append(cur_q)
-            if not get_box(raw_tp, i, pl, pr, pb, pt):  # yes, l r b t
-                raise pypdfium2.PdfiumError("Failed to get charbox.")
-            raw.append((bl.value, bb.value, br.value, bt.value))  # l, b, r, t
+        # pdfium's calls and the per-character loop run in Rust; the upright
+        # test runs here once per distinct angle (a page has few).
+        chars, raw, breaks, qs, n_chars, n_rot, n_bad, quarters = _page_chars(tp, n, L, turn)
     finally:
         tp.close()
     stats = {"chars": n_chars, "rotated": n_rot, "bad": n_bad, "quarters": quarters}
@@ -300,20 +225,20 @@ def extract_runs(
     return runs, stats
 
 
-def _native_chars(tp, n: int, L: np.ndarray, turn: int):
-    """extract_runs' character loop with the native kernels: pdfium's calls and
-    the loop run in C++, and the upright test runs here once per distinct angle.
-    Returns (chars, boxes [k, 4] as l, b, r, t, breaks, quarter turns, characters,
-    turned characters, bad characters, characters per quarter turn), or None
-    when anything is off: the Python loop then runs (and raises as it does)."""
+def _page_chars(tp, n: int, L: np.ndarray, turn: int):
+    """extract_runs' character loop: pdfium's calls and the loop run in Rust
+    (_rs.pdf_char_data, _rs.pdf_char_loop).  Returns (chars, boxes [k, 4] as
+    l, b, r, t, breaks, quarter turns, characters, turned characters, bad
+    characters, characters per quarter turn)."""
     import ctypes
 
+    import pypdfium2
     import pypdfium2.raw as R
 
     def addr(obj) -> int:
         return ctypes.cast(obj, ctypes.c_void_p).value or 0
 
-    codes, angles, cbox, ok = native.lib.pdf_char_data(
+    codes, angles, cbox, ok = _rs.pdf_char_data(
         addr(tp.raw),
         n,
         addr(R.FPDFText_GetUnicode),
@@ -323,16 +248,15 @@ def _native_chars(tp, n: int, L: np.ndarray, turn: int):
     ua, inv = np.unique(angles, return_inverse=True)
     qmap = np.empty(len(ua), np.int8)
     for j, a in enumerate(ua.tolist()):
-        try:
-            q = _quarter(L @ np.array([math.cos(a), math.sin(a)]))
-        except (ValueError, OverflowError):  # a NaN angle
-            return None
+        q = _quarter(L @ np.array([math.cos(a), math.sin(a)]))  # raises on a NaN angle
         qmap[j] = -1 if q is None else q
-    chars, qs, src, breaks, counted, n_chars, n_rot, quarters, err = (
-        native.lib.pdf_char_loop(codes, qmap[inv.reshape(-1)], ok, turn)
+    chars, qs, src, breaks, counted, n_chars, n_rot, quarters, err = _rs.pdf_char_loop(
+        codes, qmap[inv.reshape(-1)], ok, turn
     )
-    if err:
-        return None
+    if err == 1:
+        raise ValueError("chr() arg not in range(0x110000)")  # as chr() of the code point
+    if err == 2:
+        raise pypdfium2.PdfiumError("Failed to get charbox.")
     u, cnt = np.unique(counted, return_counts=True)
     n_bad = sum(bad_char_count(chr(c)) * k for c, k in zip(u.tolist(), cnt.tolist()))
     text = chars.astype("<u4").tobytes().decode("utf-32-le")

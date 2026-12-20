@@ -11,10 +11,10 @@ and no PyTorch or GPU. Published to PyPI as `indra-ocr`; the models download fro
 | `indra_ocr/` | The library: the pipeline, the ONNX Runtime sessions and the pre- and post-processing |
 | `indra_ocr/cli.py`, `indra_ocr/viewer.py` | The `indra-ocr` and `indra-ocr-viewer` entry points |
 | `indra_ocr/models.py` | The model variants and the Hugging Face repo and tag each package version pins |
-| `native/` | `indra-ocr-native`, the optional C++ kernels, built and tested by `native.yml` |
+| `rust/indra_rs/` | `indra_ocr._rs`, the Rust kernels (LM tables and beam search, reading order, line splits, the PDF text layer), built into the package by maturin |
 | `tests/` | CPU tests; they need no models and no network |
 | `tools/check_hf_models.py` | Checks that the pinned Hugging Face tags exist and hold their files |
-| `bench/` | The OmniParseBench runner |
+| `bench/` | The OmniParseBench runner; `bench/receipt/` the fork's profiling and speed scripts |
 | `docs/benchmarks.md` | Full benchmark results and throughput |
 | `examples/`, `EXAMPLES.md` | Example scripts, a notebook and example outputs |
 
@@ -46,8 +46,9 @@ uv run --no-sync python tools/check_hf_models.py   # needs network; run when you
   and `MODEL_CARD.md` in the same PR.
 - The models run only inside the package. A new model set needs a new Hugging Face tag, pinned in
   `indra_ocr/models.py`; the tag must exist before the release that pins it.
-- `native/` is a separate package with its own version, released by a `native-v*` tag. Its kernels
-  must match the Python code they replace; the native tests compare them.
+- The hot loops run only in Rust (`rust/indra_rs`); there is no Python fallback. `tests/_reference.py`
+  holds the v1.3.1 Python code verbatim, and `tests/test_rust.py` checks the kernels give its results.
+  After changing Rust code, rebuild with `uv pip install -e ".[test]"` (needs a Rust toolchain).
 
 ## Skills
 
