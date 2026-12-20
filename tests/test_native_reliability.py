@@ -11,6 +11,14 @@ nat = pytest.importorskip("indra_ocr_native")
 
 from indra_ocr import native  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _no_rust(monkeypatch):
+    """These tests are about the C++ kernels: the Rust ones, tried first, stay off."""
+    from indra_ocr import rust
+
+    monkeypatch.setattr(rust, "lib", None)
+
 pytestmark = pytest.mark.skipif(
     native.lib is None, reason="native kernels off (INDRA_OCR_NATIVE=0)"
 )

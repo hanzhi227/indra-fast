@@ -46,7 +46,7 @@ from .rec_preproc import PAD_X, pad_batch, widen, width_batches
 from .rot_gate import read_rotated
 from .rtl import flip, has_rtl, is_rtl
 from .vocab import Vocab
-from .ort_session import session
+from .ort_session import configure_threads, session
 
 ADAPTIVE_MIN_H = (
     9.0  # median line height (input px) that triggers a second detection pass
@@ -416,6 +416,7 @@ class OrtOCR:
         so = ort.SessionOptions()
         so.intra_op_num_threads = threads
         so.inter_op_num_threads = 1
+        self.thread_mode = configure_threads(so, threads)
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         # No CPU memory arena: with line batches of changing shape it kept growing
         # (onnxruntime 1.31: rec.onnx +1.4 GB over 10 identical runs; a 40-page

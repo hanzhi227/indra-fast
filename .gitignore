@@ -5,3 +5,6 @@ __pycache__/
 dist/
 build/
 uv.lock
+
+# Rust build output
+rust/indra_rs/target/

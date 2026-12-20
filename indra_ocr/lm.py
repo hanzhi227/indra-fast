@@ -20,7 +20,7 @@ import math
 
 import numpy as np
 
-from . import native
+from . import native, rust
 
 BITS = 11  # per token, unless lm.npz holds "bits"
 TAG_SHIFT = 61  # the history length goes in the top 3 bits
@@ -35,20 +35,32 @@ def _pack(tokens, bits: int = BITS) -> int:
     return k
 
 
+_RAW = ("k", "v", "hk", "hb")  # the per-length tables, as lm.npz holds them
+
+
 class NgramLM:
     def __init__(self, path):
-        z = np.load(path)
-        self.order = int(z["order"])
-        self.vocab_size = int(z["vocab_size"])
-        self.bits = int(z["bits"]) if "bits" in z else BITS
-        if self.order * self.bits > TAG_SHIFT:
-            raise ValueError(f"order {self.order} x {self.bits} bits do not fit a key")
-        self.k = [z[f"k{n}"] for n in range(self.order)]
-        self.v = [z[f"v{n}"] for n in range(self.order)]
-        self.hk = [z[f"hk{n}"] for n in range(self.order)]
-        self.hb = [z[f"hb{n}"] for n in range(self.order)]
+        self._path = path
         self.cache: dict = {}
         self.ikcache: dict = {}
+        self._native = None  # the C++ model over the same tables, made on first use
+        self._rust = None  # the Rust model, likewise
+        if rust.lib is not None:
+            try:
+                d = rust.lib.load_tables(str(path), rust.cache_dir())
+            except Exception as e:  # noqa: BLE001  (the numpy set-up below runs instead)
+                rust.failed("load_tables", e)
+            else:
+                self.order, self.bits = int(d["order"]), int(d["bits"])
+                self.vocab_size = int(d["vocab_size"])
+                self.p_keys, self.p_vals = d["p_keys"], d["p_vals"]
+                self.h_keys, self.h_vals = d["h_keys"], d["h_vals"]
+                self._max_logp = float(d["max_logp"])
+                self._set_masks()
+                return  # k, v, hk, hb load from the archive if a caller needs them
+        self._load_raw()
+        if self.order * self.bits > TAG_SHIFT:
+            raise ValueError(f"order {self.order} x {self.bits} bits do not fit a key")
         # All history lengths in one sorted table, the length in the top bits
         # (keys use at most order x bits), so a step needs one search per table.
         tags = [np.uint64(n) << np.uint64(TAG_SHIFT) for n in range(self.order)]
@@ -58,16 +70,54 @@ class NgramLM:
             o = np.argsort(allk)
             setattr(self, f"{name}_keys", allk[o])
             setattr(self, f"{name}_vals", allv[o])
+        self._set_masks()
+
+    def _set_masks(self):
         n = np.arange(self.order, dtype=np.uint64)
         self._tags = (n << np.uint64(TAG_SHIFT))[None, :]
         self._masks = ((np.uint64(1) << (np.uint64(self.bits) * n)) - np.uint64(1))[
             None, :
         ]
-        self._native = None  # the C++ model over the same tables, made on first use
+
+    def __getattr__(self, name):
+        # k, v, hk, hb (only logp and max_logp's first computation use them)
+        # are read from the archive on first use when the Rust loader made the
+        # merged tables.
+        if name in _RAW and "_path" in self.__dict__:
+            self._load_raw()
+            return self.__dict__[name]
+        raise AttributeError(name)
+
+    def _load_raw(self):
+        z = np.load(self._path)
+        self.order = int(z["order"])
+        self.vocab_size = int(z["vocab_size"])
+        self.bits = int(z["bits"]) if "bits" in z else BITS
+        if self.order * self.bits > TAG_SHIFT:
+            raise ValueError(f"order {self.order} x {self.bits} bits do not fit a key")
+        self.k = [z[f"k{n}"] for n in range(self.order)]
+        self.v = [z[f"v{n}"] for n in range(self.order)]
+        self.hk = [z[f"hk{n}"] for n in range(self.order)]
+        self.hb = [z[f"hb{n}"] for n in range(self.order)]
 
     def __getstate__(self) -> dict:
-        # the native model points into this process's tables: rebuilt on demand
-        return {**self.__dict__, "_native": None}
+        # the native and Rust models live in this process: rebuilt on demand
+        return {**self.__dict__, "_native": None, "_rust": None}
+
+    def rust_lm(self):
+        """The Rust kernels' NgramLM over these tables (same values as logp_keys)."""
+        if self._rust is None:
+            self._rust = rust.lib.NgramLM(
+                self.order,
+                self.bits,
+                self.vocab_size,
+                self.p_keys,
+                self.p_vals,
+                self.h_keys,
+                self.h_vals,
+                self.max_logp,
+            )
+        return self._rust
 
     def native_lm(self):
         """The native kernels' NgramLM over these tables (same values as logp_keys)."""
@@ -245,7 +295,23 @@ def beam_search(
     included) and their log-probabilities; a class under ``cand_floor``
     probability at a step is not tried there.  Returns (token ids, the step
     where each token was first emitted).  With the native kernels the same
-    search runs in C++ (same result: the same float64 steps and tie order)."""
+    search runs in C++ (same result: the same float64 steps and tie order),
+    and with indra-rs in Rust (a port of the C++, the same result again)."""
+    if rust.lib is not None and isinstance(lm, NgramLM):
+        try:
+            return rust.lib.beam_search(
+                np.ascontiguousarray(blank, np.float32),
+                np.ascontiguousarray(topv, np.float32),
+                np.ascontiguousarray(topi, np.int64),
+                lm.rust_lm(),
+                alpha,
+                beta,
+                beam,
+                blank_skip,
+                cand_floor,
+            )
+        except Exception as e:  # noqa: BLE001  (C++ or the search below runs instead)
+            rust.failed("beam_search", e)
     if native.lib is not None and isinstance(lm, NgramLM):
         try:
             return native.lib.beam_search(
